@@ -261,42 +261,54 @@ def run_scan_cycle(
         return
 
     eligible = [
-        item for item in candidates if not alerts_manager.is_active(item[0].symbol)
+        c for c in candidates if not alerts_manager.is_active(c.quote.symbol)
     ]
     if not eligible:
         return
 
     if analyzer is None:
-        for quote, momentum, turnover, orh in eligible:
+        for cand in eligible:
             pace_str = (
-                f"{turnover.relative_turnover_ratio:.2f}x"
-                if turnover.relative_turnover_ratio is not None
+                f"{cand.turnover.relative_turnover_ratio:.2f}x"
+                if cand.turnover.relative_turnover_ratio is not None
+                else "n/a"
+            )
+            jump_str = (
+                f"{cand.momentum.jump_pct:+.2f}%/{cand.momentum.window_minutes:.0f}m"
+                if cand.momentum is not None
                 else "n/a"
             )
             logger.info(
-                "Stage-1 Winner %s | Price=%.2f | %.0fm jump=%+.2f%% | WinVol=%.1fx | "
-                "Turnover=%s | Pace=%s | ORH=%s",
-                quote.symbol,
-                quote.price or 0.0,
-                momentum.window_minutes,
-                momentum.jump_pct,
-                momentum.volume_ratio or 0.0,
-                format_egp_millions(turnover.current_turnover_egp),
+                "Stage-1 Winner %s | trigger=%s | tier=%s | regime=%s | Price=%.2f | "
+                "Jump=%s | Turnover=%s | Pace=%s | ORH=%s",
+                cand.quote.symbol,
+                cand.tags.trigger_type,
+                cand.tags.cumulative_tier,
+                cand.tags.momentum_regime,
+                cand.quote.price or 0.0,
+                jump_str,
+                format_egp_millions(cand.turnover.current_turnover_egp),
                 pace_str,
-                f"{orh:.2f}" if orh is not None else "n/a",
+                f"{cand.orh:.2f}" if cand.orh is not None else "n/a",
             )
         return
 
     # ---- Step C: On-Demand TradingView 5m/15m RSI & VWAP + Broad Market Context ----
     try:
-        intraday_map = fetch_intraday_context([q.symbol for q, _, _, _ in eligible])
+        intraday_map = fetch_intraday_context([c.quote.symbol for c in eligible])
     except DataFetchError as exc:
         logger.warning("On-demand TradingView context fetch failed: %s", exc)
         return
 
     market_context = fetch_market_context()
 
-    for quote, momentum, turnover, orh in eligible:
+    for cand in eligible:
+        quote = cand.quote
+        momentum = cand.momentum
+        turnover = cand.turnover
+        orh = cand.orh
+        tags = cand.tags
+
         intraday_ctx = intraday_map.get(quote.symbol.upper())
         ctx_ok, ctx_reason = passes_intraday_context(quote, intraday_ctx, filter_cfg)
         if not ctx_ok:
@@ -313,13 +325,13 @@ def run_scan_cycle(
             else "n/a"
         )
         logger.info(
-            "Candidate %s | Price=%.2f | %.0fm jump=%+.2f%% | WinVol=%.1fx | "
+            "Candidate %s | trigger=%s | tier=%s | regime=%s | Price=%.2f | "
             "Turnover=%s | Pace=%s | VWAP=%.2f | RSI5=%s | RSI15=%s",
             quote.symbol,
+            tags.trigger_type,
+            tags.cumulative_tier,
+            tags.momentum_regime,
             quote.price or 0.0,
-            momentum.window_minutes,
-            momentum.jump_pct,
-            momentum.volume_ratio or 0.0,
             format_egp_millions(turnover.current_turnover_egp),
             pace_str,
             intraday_ctx.session_vwap if intraday_ctx and intraday_ctx.session_vwap else 0.0,
@@ -344,6 +356,7 @@ def run_scan_cycle(
             intraday_context=intraday_ctx,
             market_context=market_context,
             opening_range_high=orh,
+            stage1_tags=tags,
         )
         logger.info(
             "Gemini [%s] -> %s (remaining daily calls: %d) | %s",
@@ -370,6 +383,7 @@ def run_scan_cycle(
                     turnover=turnover,
                     intraday_context=intraday_ctx,
                     market_context=market_context,
+                    stage1_tags=tags,
                 )
                 if sent and not dry_run:
                     logger.info("Telegram BUY alert sent for %s.", quote.symbol)
@@ -411,10 +425,13 @@ def run_scanner_loop(args: argparse.Namespace, settings: Settings, dry_run: bool
 
     filter_cfg = FilterConfig(
         min_relative_turnover=settings.min_relative_turnover,
+        strong_relative_turnover=settings.strong_relative_turnover,
         min_turnover_floor_egp=settings.min_turnover_floor_egp,
         max_distance_from_high_pct=settings.max_distance_from_high_pct,
         min_jump_pct=settings.min_jump_pct,
+        anti_hype_jump_pct=settings.anti_hype_jump_pct,
         min_window_volume_ratio=settings.min_window_volume_ratio,
+        slow_grind_min_change_pct=settings.slow_grind_min_change_pct,
         min_volume=settings.min_volume,
         universe=settings.universe,
     )
@@ -446,7 +463,8 @@ def run_scanner_loop(args: argparse.Namespace, settings: Settings, dry_run: bool
 
     logger.info(
         "EGX33 Live-First Hybrid Scanner started | universe=%d (%s) | live_poll=%ds | "
-        "jump>=+%.1f%% in %.0f-%.0fm | win_vol>=%.1fx | rel_turnover>=%.1fx | floor=%s | "
+        "jump>=+%.1f%% in %.0f-%.0fm | win_vol>=%.1fx | anti_hype>%.1f%% | "
+        "active_turnover>=%.1fx | strong_turnover>=%.1fx | slow_grind>=+%.1f%% | floor=%s | "
         "high_dist<=%.1f%% | buy_window=10:20-13:45 | eod_exit=14:10 | min_target=+%.1f%% | "
         "cooldown=%dm | daily_cap=%d | paper_csv=%s | model=%s | dry_run=%s | no_ai=%s",
         len(settings.universe),
@@ -456,7 +474,10 @@ def run_scanner_loop(args: argparse.Namespace, settings: Settings, dry_run: bool
         settings.jump_window_min_minutes,
         settings.jump_window_max_minutes,
         settings.min_window_volume_ratio,
+        settings.anti_hype_jump_pct,
         settings.min_relative_turnover,
+        settings.strong_relative_turnover,
+        settings.slow_grind_min_change_pct,
         format_egp_millions(settings.min_turnover_floor_egp),
         settings.max_distance_from_high_pct,
         settings.min_target_pct,

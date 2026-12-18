@@ -10,6 +10,7 @@ from scanner.ai_analyzer import (
     build_system_prompt,
 )
 from scanner.data_fetcher import IntradayContext
+from scanner.filters import Stage1Tags
 from scanner.live_feed import LiveQuote, MarketContext
 from scanner.market_hours import CAIRO_TZ
 from scanner.momentum import MomentumSignal
@@ -66,9 +67,16 @@ def test_public_metrics_payload_includes_intraday_and_market_context() -> None:
         relative_turnover_ratio=2.4,
         elapsed_minutes=47.25,
         elapsed_ratio=0.175,
+        market_cap_egp=2_000_000_000.0,
+        turnover_to_mcap_pct=0.21,
     )
     intraday = IntradayContext("TMGH", rsi_5m=65.2, rsi_15m=61.4, session_vwap=83.0)
     market = MarketContext(egx30_change_pct=1.45, egx33_change_pct=1.12)
+    tags = Stage1Tags(
+        trigger_type="live_momentum_spike",
+        cumulative_tier="strong",
+        momentum_regime="high_momentum_breakout",
+    )
 
     payload = build_public_metrics_payload(
         _sample_quote(),
@@ -78,6 +86,7 @@ def test_public_metrics_payload_includes_intraday_and_market_context() -> None:
         intraday_context=intraday,
         market_context=market,
         opening_range_high=84.5,
+        stage1_tags=tags,
     )
 
     assert payload["symbol"] == "TMGH"
@@ -90,9 +99,14 @@ def test_public_metrics_payload_includes_intraday_and_market_context() -> None:
     assert payload["rsi_15m"] == 61.4
     assert payload["egx30_change_pct"] == 1.45
     assert payload["egx33_change_pct"] == 1.12
+    assert payload["trigger_type"] == "live_momentum_spike"
+    assert payload["cumulative_tier"] == "strong"
+    assert payload["momentum_regime"] == "high_momentum_breakout"
     assert payload["current_turnover_egp"] == 4_200_000.0
     assert payload["expected_turnover_egp"] == 1_750_000.0
     assert payload["relative_turnover_ratio"] == 2.4
+    assert payload["market_cap_egp"] == 2_000_000_000.0
+    assert payload["turnover_to_mcap_pct"] == 0.21
     assert "api_key" not in payload
 
 
@@ -100,6 +114,11 @@ def test_system_prompt_enforces_min_target_market_context_and_cutoffs() -> None:
     prompt = build_system_prompt(1.5)
     assert "+1.5%" in prompt
     assert "+2.0%" in prompt
+    assert "+2.5%" in prompt
+    assert "+4.0%" in prompt
+    assert "cumulative_tier" in prompt
+    assert "high_momentum_breakout" in prompt
+    assert "slow_grind_accumulation" in prompt
     assert "live_price" in prompt
     assert "egx30_change_pct" in prompt
     assert "13:45" in prompt

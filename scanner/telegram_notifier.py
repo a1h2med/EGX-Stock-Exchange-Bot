@@ -10,6 +10,7 @@ import requests
 
 from scanner.ai_analyzer import TradeDecision
 from scanner.data_fetcher import IntradayContext
+from scanner.filters import Stage1Tags
 from scanner.live_feed import LiveQuote, MarketContext
 from scanner.momentum import MomentumSignal
 from scanner.trade_tracker import AlertEvent
@@ -48,6 +49,7 @@ def format_buy_alert_ar(
     turnover: TurnoverMetrics | None = None,
     intraday_context: IntradayContext | None = None,
     market_context: MarketContext | None = None,
+    stage1_tags: Stage1Tags | None = None,
 ) -> str:
     """Format a clean Arabic Telegram HTML alert for a validated BUY signal.
 
@@ -55,9 +57,10 @@ def format_buy_alert_ar(
     1. HTML-escape all dynamic text (`symbol`, `name`, `reason_ar`) via `html.escape()`.
     2. Recompute display metrics from `signal`: `risk`, `reward`, `rr_ratio`, `risk_pct`,
        and `reward_pct` (guarding against zero denominators).
-    3. Format live quote metrics, optional Stage-1 momentum line, dynamic turnover
-       (`4.2M EGP` + `2.4x pace`), on-demand 5m/15m RSI & session VWAP, and broad
-       EGX30/EGX33 market context.
+    3. Format liquidity tier badge (`سيولة تراكمية قوية` vs `سيولة متوسطة`), optional
+       `high_momentum_breakout` warning tag, trigger badge (`live_momentum_spike` vs
+       `slow_grind_accumulation`), dynamic turnover + market-cap rotation, on-demand
+       5m/15m RSI & session VWAP, and EGX30/EGX33 market context.
     4. Append the Entry / Stop Loss / Target / R:R trade plan, Gemini's Arabic rationale,
        Cairo timestamp, and read-only disclaimer, joining lines with `"\n"`.
     """
@@ -90,9 +93,22 @@ def format_buy_alert_ar(
     lines = [
         f"🟢 <b>إشارة مضاربة لحظية (EGX33 شريعة): <code>{safe_symbol}</code></b>",
         f"🏢 {safe_name}",
-        "",
     ]
-    if momentum is not None:
+    if stage1_tags is not None:
+        tier_badge = (
+            "🔥 <b>سيولة تراكمية قوية</b>"
+            if stage1_tags.cumulative_tier == "strong"
+            else "⚖️ <b>سيولة متوسطة</b>"
+        )
+        lines.append(tier_badge)
+        if stage1_tags.momentum_regime == "high_momentum_breakout":
+            lines.append("⚠️ <b>تحذير زخم مرتفع (High Momentum Breakout)</b>")
+        if stage1_tags.trigger_type == "slow_grind_accumulation":
+            lines.append("🐢 <b>تجميع تدريجي هادئ (Slow Grind Accumulation)</b>")
+    lines.append("")
+    if momentum is not None and (
+        stage1_tags is None or stage1_tags.trigger_type == "live_momentum_spike"
+    ):
         vol_ratio_str = (
             f"{momentum.volume_ratio:.1f}x" if momentum.volume_ratio is not None else "-"
         )
@@ -112,7 +128,12 @@ def format_buy_alert_ar(
             if turnover.relative_turnover_ratio is not None
             else ""
         )
-        lines.append(f"• السيولة المتداولة: <b>{turnover_str}</b>{pace_part}")
+        mcap_part = (
+            f" | دوران القيمة السوقية: <b>{turnover.turnover_to_mcap_pct:.2f}%</b>"
+            if turnover.turnover_to_mcap_pct is not None
+            else ""
+        )
+        lines.append(f"• السيولة المتداولة: <b>{turnover_str}</b>{pace_part}{mcap_part}")
     lines += [
         f"• متوسط السعر المرجح (VWAP): <b>{vwap_str} EGP</b> | RSI: <b>{rsi_str}</b>",
         f"• مدى الجلسة: {low_str} — {high_str} EGP",
@@ -284,11 +305,13 @@ class TelegramNotifier:
         turnover: TurnoverMetrics | None = None,
         intraday_context: IntradayContext | None = None,
         market_context: MarketContext | None = None,
+        stage1_tags: Stage1Tags | None = None,
     ) -> bool:
         """Format and deliver an Arabic BUY alert for a validated trade signal.
 
         Algorithm:
-        1. Render the HTML body via `format_buy_alert_ar(...)`.
+        1. Render the HTML body via `format_buy_alert_ar(...)` including liquidity tier
+           badge, trigger type, and optional `high_momentum_breakout` warning tag.
         2. Dispatch it through `self.send_message(message, dry_run=dry_run)`.
         """
         message = format_buy_alert_ar(
@@ -299,6 +322,7 @@ class TelegramNotifier:
             turnover=turnover,
             intraday_context=intraday_context,
             market_context=market_context,
+            stage1_tags=stage1_tags,
         )
         return self.send_message(message, dry_run=dry_run)
 

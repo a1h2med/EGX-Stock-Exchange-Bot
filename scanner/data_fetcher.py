@@ -29,6 +29,7 @@ _BASELINE_COLUMNS = (
     "close",
     "close[1]",
     "average_volume_10d_calc",
+    "market_cap_basic",
 )
 
 _INTRADAY_CONTEXT_COLUMNS = (
@@ -55,6 +56,7 @@ class BaselineSnapshot:
     price: float | None
     prev_close: float | None
     avg_volume_10d: float | None
+    market_cap_egp: float | None = None
 
 
 @dataclass(frozen=True)
@@ -146,8 +148,8 @@ def parse_baseline_response(data: dict[str, Any]) -> list[BaselineSnapshot]:
     3. Filter out non-EGX rows (`exchange != "EGX"`) and non-equity types
        (`type not in {"stock", "dr"}`).
     4. Extract uppercase ticker from `row["name"]` (fallback to `item["s"]` suffix after `":"`).
-    5. Coerce `close`, `close[1]`, and `average_volume_10d_calc` via `_to_float()` and
-       return the resulting `list[BaselineSnapshot]`.
+    5. Coerce `close`, `close[1]`, `average_volume_10d_calc`, and `market_cap_basic`
+       via `_to_float()` and return the resulting `list[BaselineSnapshot]`.
     """
     rows = data.get("data")
     if not isinstance(rows, list):
@@ -187,6 +189,7 @@ def parse_baseline_response(data: dict[str, Any]) -> list[BaselineSnapshot]:
                 price=_to_float(row.get("close")),
                 prev_close=_to_float(row.get("close[1]")),
                 avg_volume_10d=_to_float(row.get("average_volume_10d_calc")),
+                market_cap_egp=_to_float(row.get("market_cap_basic")),
             )
         )
     return snapshots

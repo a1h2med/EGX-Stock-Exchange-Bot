@@ -12,7 +12,7 @@ A local, read-only Python intraday stock scanner focused exclusively on the **EG
 flowchart TD
     Start["App Startup (main.py)"] --> Init["Load .env + egx33_t0.json + UTF-8 Logging (console & logs/scanner.log)"]
     Init --> CacheCheck{"Daily Baseline Cached for Today?"}
-    CacheCheck -- "No (Startup / 09:55 Pre-Market)" --> TVBase["TradingView 1x Batch Fetch (10d Avg Vol + Prev Close)"]
+    CacheCheck -- "No (Startup / 09:55 Pre-Market)" --> TVBase["TradingView 1x Batch Fetch (10d Avg Vol + Prev Close + Market Cap)"]
     TVBase --> CacheStore["Cache in Memory (TurnoverBaselineCache)"]
     CacheCheck -- "Yes (Reuse Cache)" --> MarketGate
     CacheStore --> MarketGate{"EGX Session Open? (Sun-Thu 10:00-14:30)"}
@@ -26,7 +26,7 @@ flowchart TD
     LivePoll --> Trackers["Update ORH (10:00-10:20) & 5-10m Rolling History"]
     Trackers --> ActiveCheck["Check Active Alerts (Target / Stop Loss / +1.5% Trailing Stop / 14:10 EOD)"]
     ActiveCheck -- "Trailing Stop / Exit Event" --> ExitOut["Send Arabic Telegram Update + Log EXIT to paper_trades.csv"]
-    ActiveCheck --> Stage1["Stage-1 Live Filter: Cash Turnover Pace (>=1.8x & 500K), 5-10m Jump (>=1%), >Open, >=ORH, <=0.5% Pullback from High"]
+    ActiveCheck --> Stage1["Stage-1 Live Filter: Active Spike (>=1.0x, >=2.0x win vol, Anti-Hype >3.5%) OR Slow Grind (>=1.8x, +1.5%-7%) + ORH / >Open / <=0.5% Pullback"]
 
     Stage1 -- "Rejected" --> DebugLog["Log Rejection + Pace at DEBUG"]
     Stage1 -- "Passed & 10:20-13:45 Window" --> TVOnDemand["On-Demand TradingView (5m/15m RSI + Session VWAP) + Mubasher EGX30/EGX33"]
@@ -89,31 +89,39 @@ The scanner is built for **conservative T+0 intraday momentum scalping** on liqu
 ### 1. Live-First Hybrid Data Architecture
 - **Live Primary Poll (Every 60s, configurable 60–120s)**: Polls Mubasher's live EGX 33 Shariah constituents endpoint (`GET /api/v1/tadawuly/marketIndex/EGX/constituents/SHARIAH`) in a single lightweight request for live price, open, high, low, volume, and turnover — eliminating TradingView's 15-minute delay from Stage-1 triggers and exit monitoring.
 - **TradingView Restricted to Two Non-Polling Uses**:
-  1. **Once-Daily `09:55 AM` (and Startup) Baseline Cache**: Single batch request fetching `average_volume_10d_calc`, `close`, and `close[1]` to compute `avg_daily_turnover = average_volume_10d * prev_close` and cache 10-day average share volume.
+  1. **Once-Daily `09:55 AM` (and Startup) Baseline Cache**: Single batch request fetching `average_volume_10d_calc`, `close`, `close[1]`, and `market_cap_basic` to compute `avg_daily_turnover = average_volume_10d * prev_close`, cache 10-day average share volume, and compute live `turnover_to_mcap_pct`.
   2. **On-Demand Intraday Context (Stage-1 Winners Only)**: Fetches `RSI|5`, `RSI|15`, and session `VWAP|5`/`VWAP` (explicitly **not** daily 1D RSI) *only* for symbols that pass Stage-1.
 - **Broad Market Context**: Fetches live **EGX 30** and **EGX 33 Shariah** index intraday `% change` (`GET /api/v1/tadawuly/marketIndex/EGX`) and includes them in Gemini's JSON payload.
 
 ### 2. Stage-1 Live Deterministic Filters (Zero TradingView Calls)
 Every live poll evaluates all symbols in `config/egx33_t0.json` against:
-1. **Dynamic Time-Adjusted Relative Turnover**:
-   - EGX runs `10:00–14:30` Cairo (`270` min); elapsed minutes are clamped to `[20, 270]`:
-     $$\text{expected\_turnover\_so\_far} = \text{avg\_daily\_turnover} \times \frac{\text{elapsed\_minutes}}{270}$$
-     $$\text{relative\_turnover\_ratio} = \frac{\text{current\_turnover}}{\text{expected\_turnover\_so\_far}}$$
-   - Requires **BOTH** `relative_turnover_ratio >= 1.8` (`MIN_RELATIVE_TURNOVER`) **AND** `current_turnover >= 500,000 EGP` (`MIN_TURNOVER_FLOOR_EGP`). Missing/zero baselines log a warning and fall back to the 500K EGP safety floor only.
-2. **Gap-Up & Opening Range Guards**:
-   - Records each stock's **Opening Range High (`ORH`)** during `10:00–10:20 AM` Cairo.
-   - Requires `live_price > open_price` (no gap-up fades), `live_price >= ORH`, and `live_price` within **`0.5%`** of the current intraday high (`MAX_DISTANCE_FROM_HIGH_PCT=0.5`).
-3. **Short-Window Live Momentum Trigger** *(requires ~5 minutes of live poll history)*:
-   - Live price jump `>= +1.0%` (`MIN_JUMP_PCT`) within the last `5–10` minutes paired with a window volume surge `>= 2.0x` normal pace (`MIN_WINDOW_VOLUME_RATIO`).
-   - Daily `Change %` inside `[+1.0%, +7.0%]`.
+1. **Shared Base Guards** (required by both Stage-1 branches):
+   - `current_turnover >= 500,000 EGP` (`MIN_TURNOVER_FLOOR_EGP` absolute safety floor)
+   - `live_price > open_price` (blocks gap-up fades)
+   - `live_price >= ORH` (Opening Range High recorded during `10:00–10:20 AM` Cairo)
+   - `live_price` within **`0.5%`** of the current intraday high (`MAX_DISTANCE_FROM_HIGH_PCT=0.5`)
+   - Daily `Change % <= +7.0%`
+2. **Primary Branch (`"trigger_type": "live_momentum_spike"`)**:
+   - **Step A (Active Gate)**: `relative_turnover_ratio >= 1.0` (`MIN_RELATIVE_TURNOVER`), daily `Change % >= +1.0%`, 5–10m `jump_pct >= +1.0%` (`MIN_JUMP_PCT`), and `window_volume_ratio >= 2.0x` (`MIN_WINDOW_VOLUME_RATIO`).
+   - **Step B (Conditional Anti-Hype Guard)**:
+     - If `jump_pct > 3.5%` (`ANTI_HYPE_JUMP_PCT`) AND `relative_turnover_ratio < 1.8` (`STRONG_RELATIVE_TURNOVER`, or missing baseline): **REJECT** and log at `DEBUG` with reason `"thin_volume_hype_spike"`.
+     - If `jump_pct > 3.5%` AND `relative_turnover_ratio >= 1.8`: **ALLOW** tagged `momentum_regime = "high_momentum_breakout"` (otherwise `"normal_breakout"`).
+   - **Liquidity Tier**: `cumulative_tier = "strong"` if `relative_turnover_ratio >= 1.8` else `"moderate"`.
+3. **Fallback Branch (`"trigger_type": "slow_grind_accumulation"`)**:
+   - Evaluated when base guards pass but the short-window spike condition is not met (`jump_pct < 1.0%`, `window_volume_ratio < 2.0x`, or still warming up):
+   - Requires `relative_turnover_ratio >= 1.8` (`STRONG_RELATIVE_TURNOVER`) AND daily `Change %` in `[+1.5%, +7.0%]` (`SLOW_GRIND_MIN_CHANGE_PCT=1.5`).
+   - Tagged `trigger_type = "slow_grind_accumulation"` and `cumulative_tier = "strong"`.
 
-Set `LOG_LEVEL=DEBUG` to log every rejected symbol with its turnover and pace ratio.
+Set `LOG_LEVEL=DEBUG` to log every rejected symbol with its turnover, pace ratio, and rejection reason (including `thin_volume_hype_spike`).
 
-### 3. Stage-2 On-Demand Intraday Confirmation & Gemini AI Evaluation
+### 3. Stage-2 On-Demand Intraday Confirmation & Gemini AI Risk Sizing
 Only for Stage-1 winners (not already open in `active_alerts`):
 1. **On-Demand TradingView Confirmation**: Requires `live_price > session_vwap` and intraday RSI (`RSI|15`, fallback `RSI|5`) inside `[50, 72]`.
-2. **Gemini Structured Evaluation**: Sends strictly public market metrics JSON (`live_price`, OHLC, `opening_range_high`, `distance_from_high_pct`, `session_vwap`, `rsi_5m`, `rsi_15m`, `current_turnover_egp`, `expected_turnover_egp`, `relative_turnover_ratio`, short-window momentum, `egx30_change_pct`, `egx33_change_pct`, and Cairo time).
-3. **Hard Python Post-Validation**: Downgrades any Gemini `BUY` to `IGNORE` unless `target > entry > stop_loss > 0`, Risk/Reward `>= 1:2` (`1.95` tolerance), and `target >= live_price * 1.015` (at least `+1.5%`, preferring `+2.0%+`, to comfortably cover ~`0.5%` Thndr + EGX round-trip fees).
+2. **Gemini Structured Evaluation**: Sends strictly public market metrics JSON including `trigger_type`, `cumulative_tier`, `momentum_regime`, `market_cap_egp`, `turnover_to_mcap_pct`, `live_price`, `opening_range_high`, `distance_from_high_pct`, `session_vwap`, `rsi_5m`, `rsi_15m`, `current_turnover_egp`, `expected_turnover_egp`, `relative_turnover_ratio`, short-window momentum, `egx30_change_pct`, `egx33_change_pct`, and Cairo time.
+   - `cumulative_tier == "moderate"` (`1.0x–1.8x`): tight `stop_loss` (near recent 10m low or VWAP) and conservative target (`+1.5%` to `+2.0%`).
+   - `cumulative_tier == "strong"` (`>= 1.8x`): wider `stop_loss` breathing room and higher realistic target (`+2.5%` to `+4.0%`), keeping `R:R >= 1:2`.
+   - `momentum_regime == "high_momentum_breakout"`: weighs sustained strong liquidity rather than blindly rejecting `> 3.5%` spikes.
+3. **Hard Python Post-Validation**: Downgrades any Gemini `BUY` to `IGNORE` unless `target > entry > stop_loss > 0`, Risk/Reward `>= 1:2` (`1.95` tolerance), and `target >= live_price * 1.015` (at least `+1.5%` to cover ~`0.5%` Thndr + EGX round-trip fees).
 
 ### 4. T+0 Session Cutoffs, Active Alerts, Trailing Stop & Paper Trading
 | Cairo Window (Sun–Thu) | Scanner Behavior |

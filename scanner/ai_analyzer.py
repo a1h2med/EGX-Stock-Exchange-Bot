@@ -12,6 +12,7 @@ from google.genai import types
 from pydantic import BaseModel, Field
 
 from scanner.data_fetcher import IntradayContext
+from scanner.filters import Stage1Tags
 from scanner.live_feed import LiveQuote, MarketContext
 from scanner.momentum import MomentumSignal
 from scanner.turnover import TurnoverMetrics
@@ -20,21 +21,27 @@ logger = logging.getLogger(__name__)
 
 _SYSTEM_PROMPT_TEMPLATE = """You are a conservative Egyptian Exchange (EGX) T+0 intraday scalper and strict risk manager.
 You trade ONLY large/mid-cap EGX33 Shariah Index stocks through Thndr.
-You receive ONLY public intraday market metrics in JSON for a single stock that just passed live Stage-1 triggers (5-10 min price jump + volume surge, dynamic turnover pace >= 1.8x, Opening Range High breakout, and price near intraday high) plus on-demand 5m/15m RSI, session VWAP, and EGX30/EGX33 market index context.
+You receive ONLY public intraday market metrics in JSON for a single stock that just passed live Stage-1 screening (either a `live_momentum_spike` or a `slow_grind_accumulation` setup), along with on-demand 5m/15m RSI, session VWAP, market-cap turnover rotation (`market_cap_egp`, `turnover_to_mcap_pct`), and EGX30/EGX33 market index context.
 
 Your job is to decide whether the setup offers a clean, disciplined T+0 scalp and return strict JSON matching the schema.
 
 Rules:
-1. Analyze live_price relative to session_vwap, opening_range_high, distance_from_high_pct, Low of Day (support), the short-window jump and volume surge, intraday liquidity pace (current_turnover_egp vs expected_turnover_egp and relative_turnover_ratio), 5m/15m RSI headroom (rsi_5m, rsi_15m), broad market sentiment (egx30_change_pct and egx33_change_pct — be extra skeptical of breakouts if both indices are sharply negative), and Cairo session time.
+1. CONTEXT ANALYSIS: Analyze `live_price` relative to `session_vwap`, `opening_range_high`, `distance_from_high_pct`, Low of Day (support), short-window jump & volume surge, intraday liquidity pace (`current_turnover_egp`, `expected_turnover_egp`, `relative_turnover_ratio`), `turnover_to_mcap_pct`, 5m/15m RSI headroom (`rsi_5m`, `rsi_15m`), broad market sentiment (`egx30_change_pct` and `egx33_change_pct` — be extra skeptical if both indices are sharply negative), and Cairo session time.
 2. T+0 TIME DISCIPLINE: New entries are cut off at 13:45 Cairo and all T+0 positions receive an end-of-session exit reminder at 14:10 Cairo (market closes 14:30). Be progressively more conservative after 13:15 Cairo unless liquidity and momentum clearly support reaching target before 14:10.
-3. MINIMUM TARGET (fees): Thndr brokerage + EGX/MCDR round-trip fees are ~0.5%. "target" MUST be at least +{min_target_pct:.1f}% above live_price (target >= live_price * {min_target_multiplier:.3f}). Prefer a target of +2.0% or more when intraday range and momentum allow. If a realistic intraday move of at least +{min_target_pct:.1f}% is not plausible, return "IGNORE".
-4. MINIMUM RISK/REWARD: (target - entry) / (entry - stop_loss) >= 2.0. With a +{min_target_pct:.1f}% target this means the stop loss can be at most ~{max_stop_pct:.2f}% below entry; if no logical stop exists that tight, return "IGNORE".
-5. For a "BUY" decision:
-   - "entry" should be near live_price (realistic limit/market entry).
-   - "stop_loss" must be strictly below "entry", placed logically below session_vwap, opening_range_high, or key intraday support.
-   - "target" must be strictly above "entry" and satisfy rules 3 and 4.
-6. If returning "IGNORE", set entry, stop_loss, and target to 0.0.
-7. Write "reason_ar" in clear, concise Arabic (1 to 2 short sentences explaining the technical rationale or why it was ignored)."""
+3. LIQUIDITY-TIER RISK & TARGET SIZING:
+   - If `cumulative_tier == "moderate"` (`1.0x-1.8x` pace): keep a tight `stop_loss` (near the recent 10m low or `session_vwap`) and a conservative intraday `target` (`+1.5%` to `+2.0%` above `live_price`).
+   - If `cumulative_tier == "strong"` (`>= 1.8x` pace): allow slightly wider `stop_loss` breathing room to absorb intraday volatility and set a higher realistic intraday `target` (`+2.5%` to `+4.0%` above `live_price`), while strictly maintaining `R:R >= 1:2`.
+4. REGIME & TRIGGER GUIDANCE:
+   - If `momentum_regime == "high_momentum_breakout"` (`>3.5%` short-window jump backed by `>= 1.8x` strong cumulative liquidity): evaluate whether sustained liquidity and `turnover_to_mcap_pct` justify entering on strength or if the move is overextended; do NOT blindly reject solely due to the `>3.5%` jump.
+   - If `trigger_type == "slow_grind_accumulation"`: recognize steady institutional accumulation near intraday highs backed by strong cumulative liquidity (`>= 1.8x`) even without a sudden 5-10m spike, and size targets realistically for a steady trend continuation.
+5. MINIMUM TARGET (fees): Thndr brokerage + EGX/MCDR round-trip fees are ~0.5%. `target` MUST be at least `+{min_target_pct:.1f}%` above `live_price` (`target >= live_price * {min_target_multiplier:.3f}`). If a realistic intraday move of at least `+{min_target_pct:.1f}%` is not plausible, return `"IGNORE"`.
+6. MINIMUM RISK/REWARD: `(target - entry) / (entry - stop_loss) >= 2.0`. With a `+{min_target_pct:.1f}%` target this means the stop loss can be at most ~`{max_stop_pct:.2f}%` below entry; if no logical stop exists that preserves `>= 1:2`, return `"IGNORE"`.
+7. For a `"BUY"` decision:
+   - `entry` should be near `live_price` (realistic limit/market entry).
+   - `stop_loss` must be strictly below `entry`, placed logically below `session_vwap`, `opening_range_high`, or recent support.
+   - `target` must be strictly above `entry` and satisfy rules 3, 5, and 6.
+8. If returning `"IGNORE"`, set `entry`, `stop_loss`, and `target` to `0.0`.
+9. Write `reason_ar` in clear, concise Arabic (1 to 2 short sentences explaining the technical rationale or why it was ignored)."""
 
 
 def build_system_prompt(min_target_pct: float = 1.5) -> str:
@@ -80,6 +87,7 @@ def build_public_metrics_payload(
     intraday_context: IntradayContext | None = None,
     market_context: MarketContext | None = None,
     opening_range_high: float | None = None,
+    stage1_tags: Stage1Tags | None = None,
 ) -> dict[str, Any]:
     """Build a JSON-serializable dict containing strictly public market metrics.
 
@@ -91,9 +99,12 @@ def build_public_metrics_payload(
        and derived `distance_above_vwap_pct`) when `intraday_context` is supplied.
     3. Merge broad EGX index context (`egx30_change_pct`, `egx33_change_pct`) when
        `market_context` is supplied.
-    4. Merge short-window momentum (`window_minutes`, `window_price_jump_pct`,
-       `window_volume`, `window_volume_vs_normal`) and dynamic turnover pace
-       (`current_turnover_egp`, `expected_turnover_egp`, `relative_turnover_ratio`).
+    4. Merge Stage-1 classification tags (`trigger_type`, `cumulative_tier`,
+       `momentum_regime`) when `stage1_tags` is supplied.
+    5. Merge short-window momentum (`window_minutes`, `window_price_jump_pct`,
+       `window_volume`, `window_volume_vs_normal`) and dynamic turnover + market-cap
+       rotation (`current_turnover_egp`, `expected_turnover_egp`,
+       `relative_turnover_ratio`, `market_cap_egp`, `turnover_to_mcap_pct`).
     """
     session_vwap = intraday_context.session_vwap if intraday_context is not None else None
     dist_above_vwap: float | None = None
@@ -143,6 +154,14 @@ def build_public_metrics_payload(
             else None
         ),
     }
+    if stage1_tags is not None:
+        payload.update(
+            {
+                "trigger_type": stage1_tags.trigger_type,
+                "cumulative_tier": stage1_tags.cumulative_tier,
+                "momentum_regime": stage1_tags.momentum_regime,
+            }
+        )
     if momentum is not None:
         payload.update(
             {
@@ -166,6 +185,12 @@ def build_public_metrics_payload(
                     if turnover.relative_turnover_ratio is not None
                     else None
                 ),
+                "market_cap_egp": (
+                    round(turnover.market_cap_egp, 2)
+                    if turnover.market_cap_egp is not None
+                    else None
+                ),
+                "turnover_to_mcap_pct": turnover.turnover_to_mcap_pct,
             }
         )
     return payload
@@ -274,11 +299,14 @@ class GeminiAnalyzer:
         intraday_context: IntradayContext | None = None,
         market_context: MarketContext | None = None,
         opening_range_high: float | None = None,
+        stage1_tags: Stage1Tags | None = None,
     ) -> TradeDecision | None:
-        """Send public stock + market context metrics to Gemini and return a validated decision.
+        """Send public stock + tier/regime + market context metrics to Gemini and validate.
 
         Algorithm:
-        1. Build the public-metrics JSON payload via `build_public_metrics_payload(...)`.
+        1. Build the public-metrics JSON payload via `build_public_metrics_payload(...)`
+           including `trigger_type`, `cumulative_tier`, `momentum_regime`,
+           `market_cap_egp`, and `turnover_to_mcap_pct`.
         2. Build `GenerateContentConfig` with `system_instruction=self._system_prompt`,
            `response_mime_type="application/json"`, `response_schema=TradeDecision`, and
            low `temperature=0.1`.
@@ -298,6 +326,7 @@ class GeminiAnalyzer:
             intraday_context=intraday_context,
             market_context=market_context,
             opening_range_high=opening_range_high,
+            stage1_tags=stage1_tags,
         )
         config = types.GenerateContentConfig(
             system_instruction=self._system_prompt,

@@ -6,6 +6,7 @@ from unittest.mock import MagicMock, patch
 
 from scanner.ai_analyzer import TradeDecision
 from scanner.data_fetcher import IntradayContext
+from scanner.filters import Stage1Tags
 from scanner.live_feed import LiveQuote, MarketContext
 from scanner.market_hours import CAIRO_TZ
 from scanner.momentum import MomentumSignal
@@ -43,12 +44,15 @@ def _sample_decision() -> TradeDecision:
     )
 
 
-def test_format_buy_alert_ar_escapes_html_and_shows_turnover_and_indices() -> None:
+def test_format_buy_alert_ar_escapes_html_and_shows_tier_regime_and_indices() -> None:
     dt = datetime(2026, 12, 17, 11, 30, tzinfo=CAIRO_TZ)
-    momentum = MomentumSignal(8.0, 84.0, 85.0, 1.2, 250_000.0, 100_000.0, 2.5)
-    turnover = TurnoverMetrics(4_200_000.0, 10_000_000.0, 1_750_000.0, 2.4, 90.0, 90.0 / 270.0)
+    momentum = MomentumSignal(8.0, 84.0, 85.0, 3.8, 250_000.0, 100_000.0, 2.5)
+    turnover = TurnoverMetrics(
+        4_200_000.0, 10_000_000.0, 1_750_000.0, 2.4, 90.0, 90.0 / 270.0, 2_000_000_000.0, 0.21
+    )
     intraday = IntradayContext("TMGH", rsi_5m=64.0, rsi_15m=60.5, session_vwap=83.5)
     market = MarketContext(egx30_change_pct=1.85, egx33_change_pct=1.40)
+    strong_hype_tags = Stage1Tags("live_momentum_spike", "strong", "high_momentum_breakout")
 
     msg = format_buy_alert_ar(
         _sample_quote(),
@@ -58,16 +62,38 @@ def test_format_buy_alert_ar_escapes_html_and_shows_turnover_and_indices() -> No
         turnover=turnover,
         intraday_context=intraday,
         market_context=market,
+        stage1_tags=strong_hype_tags,
     )
 
     assert "TMGH &amp; &lt;Egypt&gt;" in msg
     assert "&lt;مؤكد&gt;" in msg
     assert "EGX33 شريعة" in msg
+    assert "سيولة تراكمية قوية" in msg
+    assert "High Momentum Breakout" in msg
     assert "4.2M EGP" in msg
     assert "2.4x pace" in msg
+    assert "0.21%" in msg
     assert "5m: 64.0 | 15m: 60.5" in msg
     assert "EGX30 (<b>+1.85%</b>)" in msg
     assert "1 : 2.00" in msg
+
+    # Moderate tier + slow grind badges
+    mod_msg = format_buy_alert_ar(
+        _sample_quote(),
+        _sample_decision(),
+        dt,
+        stage1_tags=Stage1Tags("live_momentum_spike", "moderate", "normal_breakout"),
+    )
+    assert "سيولة متوسطة" in mod_msg
+    assert "High Momentum Breakout" not in mod_msg
+
+    grind_msg = format_buy_alert_ar(
+        _sample_quote(),
+        _sample_decision(),
+        dt,
+        stage1_tags=Stage1Tags("slow_grind_accumulation", "strong", "normal_breakout"),
+    )
+    assert "Slow Grind Accumulation" in grind_msg
 
 
 def test_format_trailing_stop_and_exit_alerts() -> None:

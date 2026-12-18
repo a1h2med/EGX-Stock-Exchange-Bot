@@ -10,9 +10,13 @@ from pathlib import Path
 
 from dotenv import load_dotenv
 
-# Configurable Stage-1 Time-Adjusted Relative Turnover & Breakout Guard thresholds
-MIN_RELATIVE_TURNOVER = 1.8
+# Configurable Stage-1 Turnover, Momentum, Anti-Hype & Breakout Guard thresholds
+MIN_RELATIVE_TURNOVER = 1.0
+STRONG_RELATIVE_TURNOVER = 1.8
 MIN_TURNOVER_FLOOR_EGP = 500_000.0
+MIN_WINDOW_VOLUME_RATIO = 2.0
+ANTI_HYPE_JUMP_PCT = 3.5
+SLOW_GRIND_MIN_CHANGE_PCT = 1.5
 MAX_DISTANCE_FROM_HIGH_PCT = 0.5
 ROUND_TRIP_FEE_PCT = 0.5
 
@@ -161,13 +165,16 @@ class Settings:
     symbol_cooldown_minutes: int = 30
     max_gemini_calls_per_day: int = 30
     min_relative_turnover: float = MIN_RELATIVE_TURNOVER
+    strong_relative_turnover: float = STRONG_RELATIVE_TURNOVER
     min_turnover_floor_egp: float = MIN_TURNOVER_FLOOR_EGP
     max_distance_from_high_pct: float = MAX_DISTANCE_FROM_HIGH_PCT
     min_volume: float = 0.0
     min_jump_pct: float = 1.0
+    anti_hype_jump_pct: float = ANTI_HYPE_JUMP_PCT
+    slow_grind_min_change_pct: float = SLOW_GRIND_MIN_CHANGE_PCT
     jump_window_min_minutes: float = 5.0
     jump_window_max_minutes: float = 10.0
-    min_window_volume_ratio: float = 2.0
+    min_window_volume_ratio: float = MIN_WINDOW_VOLUME_RATIO
     min_daily_rvol: float = 0.0
     min_target_pct: float = 1.5
     dry_run: bool = False
@@ -269,6 +276,12 @@ def load_settings(
             "MIN_RELATIVE_TURNOVER",
             minimum=0.1,
         ),
+        strong_relative_turnover=_parse_float(
+            os.getenv("STRONG_RELATIVE_TURNOVER"),
+            STRONG_RELATIVE_TURNOVER,
+            "STRONG_RELATIVE_TURNOVER",
+            minimum=0.1,
+        ),
         min_turnover_floor_egp=_parse_float(
             os.getenv("MIN_TURNOVER_FLOOR_EGP"),
             MIN_TURNOVER_FLOOR_EGP,
@@ -285,10 +298,25 @@ def load_settings(
         min_jump_pct=_parse_float(
             os.getenv("MIN_JUMP_PCT"), 1.0, "MIN_JUMP_PCT", minimum=0.1
         ),
+        anti_hype_jump_pct=_parse_float(
+            os.getenv("ANTI_HYPE_JUMP_PCT"),
+            ANTI_HYPE_JUMP_PCT,
+            "ANTI_HYPE_JUMP_PCT",
+            minimum=0.5,
+        ),
+        slow_grind_min_change_pct=_parse_float(
+            os.getenv("SLOW_GRIND_MIN_CHANGE_PCT"),
+            SLOW_GRIND_MIN_CHANGE_PCT,
+            "SLOW_GRIND_MIN_CHANGE_PCT",
+            minimum=0.1,
+        ),
         jump_window_min_minutes=window_min,
         jump_window_max_minutes=window_max,
         min_window_volume_ratio=_parse_float(
-            os.getenv("MIN_WINDOW_VOLUME_RATIO"), 2.0, "MIN_WINDOW_VOLUME_RATIO", minimum=0.1
+            os.getenv("MIN_WINDOW_VOLUME_RATIO"),
+            MIN_WINDOW_VOLUME_RATIO,
+            "MIN_WINDOW_VOLUME_RATIO",
+            minimum=0.1,
         ),
         min_daily_rvol=_parse_float(os.getenv("MIN_DAILY_RVOL"), 0.0, "MIN_DAILY_RVOL"),
         min_target_pct=_parse_float(

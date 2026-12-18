@@ -20,6 +20,7 @@ def _baseline(
     price: float | None = 85.0,
     prev_close: float | None = 84.0,
     avg_vol: float | None = 1_000_000.0,
+    market_cap: float | None = 10_000_000_000.0,
 ) -> BaselineSnapshot:
     return BaselineSnapshot(
         symbol=symbol,
@@ -28,6 +29,7 @@ def _baseline(
         price=price,
         prev_close=prev_close,
         avg_volume_10d=avg_vol,
+        market_cap_egp=market_cap,
     )
 
 
@@ -129,3 +131,25 @@ def test_dynamic_relative_turnover_ratio_calculation() -> None:
     assert metrics is not None
     assert metrics.expected_turnover_egp == pytest.approx(5_000_000.0)
     assert metrics.relative_turnover_ratio == pytest.approx(2.0)
+    assert metrics.market_cap_egp == pytest.approx(10_000_000_000.0)
+    assert metrics.turnover_to_mcap_pct == pytest.approx(0.1)
+
+
+def test_missing_or_zero_market_cap_skips_ratio_gracefully() -> None:
+    cache = TurnoverBaselineCache()
+    cache.refresh_from_snapshots(
+        [
+            _baseline(symbol="NOMCAP", price=10.0, prev_close=10.0, avg_vol=1_000_000.0, market_cap=None),
+            _baseline(symbol="ZEROCAP", price=10.0, prev_close=10.0, avg_vol=1_000_000.0, market_cap=0.0),
+        ],
+        datetime(2026, 12, 17, 9, 55, tzinfo=CAIRO_TZ),
+    )
+    assert cache.get_market_cap("NOMCAP") is None
+    assert cache.get_market_cap("ZEROCAP") is None
+
+    dt = datetime(2026, 12, 17, 12, 15, tzinfo=CAIRO_TZ)
+    m1 = cache.evaluate(_quote(symbol="NOMCAP", value_traded=10_000_000.0), dt)
+    m2 = cache.evaluate(_quote(symbol="ZEROCAP", value_traded=10_000_000.0), dt)
+    assert m1 is not None and m1.market_cap_egp is None and m1.turnover_to_mcap_pct is None
+    assert m2 is not None and m2.market_cap_egp is None and m2.turnover_to_mcap_pct is None
+    assert m1.relative_turnover_ratio == pytest.approx(2.0)

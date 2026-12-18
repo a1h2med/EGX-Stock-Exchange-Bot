@@ -19,15 +19,24 @@ def test_parse_baseline_response_valid_and_edge_cases() -> None:
         "data": [
             {
                 "s": "EGX:ORAS",
-                "d": ["ORAS", "Orascom Construction Plc", "EGX", "stock", 705.0, 715.0, 461172.3],
+                "d": [
+                    "ORAS",
+                    "Orascom Construction Plc",
+                    "EGX",
+                    "stock",
+                    705.0,
+                    715.0,
+                    461172.3,
+                    82_000_000_000.0,
+                ],
             },
             {
                 "s": "NASDAQ:AAPL",
-                "d": ["AAPL", "Apple Inc", "NASDAQ", "stock", 200.0, 198.0, 900000.0],
+                "d": ["AAPL", "Apple Inc", "NASDAQ", "stock", 200.0, 198.0, 900000.0, 3_000_000_000_000.0],
             },
             {
                 "s": "EGX:COMI",
-                "d": ["", "CIB", "EGX", "stock", 85.0, None, float("nan")],
+                "d": ["", "CIB", "EGX", "stock", 85.0, None, float("nan"), None],
             },
             {"s": "BAD", "d": []},
         ],
@@ -39,10 +48,12 @@ def test_parse_baseline_response_valid_and_edge_cases() -> None:
     assert snaps[0].price == 705.0
     assert snaps[0].prev_close == 715.0
     assert snaps[0].avg_volume_10d == 461172.3
+    assert snaps[0].market_cap_egp == 82_000_000_000.0
 
     assert snaps[1].symbol == "COMI"
     assert snaps[1].prev_close is None
     assert snaps[1].avg_volume_10d is None
+    assert snaps[1].market_cap_egp is None
 
 
 def test_parse_intraday_context_prefers_5m_vwap_and_captures_5m_15m_rsi() -> None:
